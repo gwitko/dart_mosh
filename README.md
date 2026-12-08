@@ -24,4 +24,23 @@ session.stdout.listen(terminal.writeBytes);
 await session.send(utf8.encode('ls\r'));
 ```
 
+## Bring your own transport
+
+Packets go over a `dart:io` UDP socket (`MoshUdpChannel`) by default. To send
+them some other way, such as a platform socket, a proxy or tunnel, or a tap that
+logs traffic while debugging, implement `MoshDatagramChannel` and pass a
+factory:
+
+```dart
+final session = await MoshSession.connect(
+  server: server,
+  cipher: MoshPacketCipher.aesOcb(server.key),
+  openChannel: ({localAddress, localPort = 0}) async => MyChannel(server),
+);
+```
+
+The session still does all the encryption, framing, and retransmission; a
+channel only moves opaque packets. `rehome()` asks the factory for a fresh
+channel.
+
 Used by Conduit for Mosh transport.

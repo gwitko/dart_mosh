@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0
+
+- Pluggable transport: `MoshSession.connect` takes an optional `openChannel`
+  factory for a `MoshDatagramChannel`, so apps can carry packets over a
+  platform socket, a proxy, or a debugging tap instead of `dart:io` UDP
+  ([#1](https://github.com/gwitko/dart_mosh/issues/1)). `rehome()` opens its
+  new channel through the same factory.
+- The UDP socket handling moved into `MoshUdpChannel`, the default channel.
+  Behaviour is unchanged.
+
 ## 0.0.4
 
 - Treat UDP send failures (e.g. the local interface going down) as ordinary

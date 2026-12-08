@@ -5,6 +5,7 @@
 /// terminal rendering, and process lifecycle.
 library;
 
+export 'src/channel.dart';
 export 'src/constants.dart';
 export 'src/crypto/aead.dart';
 export 'src/crypto/aes_ocb.dart';

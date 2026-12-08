@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'channel.dart';
 import 'constants.dart';
 import 'crypto/aead.dart';
 import 'exception.dart';
@@ -16,24 +17,22 @@ import 'protocol/rtt.dart';
 import 'protocol/transport.dart';
 import 'server_config.dart';
 
-/// UDP Mosh session for terminal input, output, acknowledgements, and rehoming.
+/// Mosh session for terminal input, output, acknowledgements, and rehoming.
 class MoshSession {
   MoshSession._({
-    required RawDatagramSocket socket,
-    required InternetAddress remoteAddress,
-    required int remotePort,
+    required MoshDatagramChannel channel,
+    required MoshDatagramChannelFactory openChannel,
     required MoshCipher cipher,
     required int sendMtu,
     required Duration ackInterval,
     int? columns,
     int? rows,
-  }) : _socket = socket,
-       _remoteAddress = remoteAddress,
-       _remotePort = remotePort,
+  }) : _channel = channel,
+       _openChannel = openChannel,
        _cipher = cipher,
        _sendMtu = sendMtu,
        _ackInterval = ackInterval.inMilliseconds {
-    _socketSub = _socket.listen(_handleSocketEvent, onError: _stderr.add);
+    _channelSub = _listen(_channel);
     if (columns != null && rows != null) {
       _pending.add(MoshResize(columns: columns, rows: rows));
     }
@@ -43,9 +42,8 @@ class MoshSession {
 
   static const int _ackDelay = 100;
 
-  RawDatagramSocket _socket;
-  final InternetAddress _remoteAddress;
-  final int _remotePort;
+  MoshDatagramChannel _channel;
+  final MoshDatagramChannelFactory _openChannel;
   final MoshCipher _cipher;
   final int _sendMtu;
   final int _ackInterval;
@@ -59,7 +57,7 @@ class MoshSession {
   final _pending = <MoshClientInstruction>[];
   final _clock = Stopwatch()..start();
   final _random = Random.secure();
-  late StreamSubscription<RawSocketEvent> _socketSub;
+  late StreamSubscription<Uint8List> _channelSub;
   Timer? _timer;
   var _closed = false;
   var _serverShutdown = false;
@@ -92,11 +90,17 @@ class MoshSession {
       ? Duration(microseconds: (_rtt.srtt * 1000).round())
       : null;
 
-  /// Opens a UDP session to [server].
+  /// Opens a session to [server].
+  ///
+  /// Packets go over a [MoshUdpChannel] to [address], or to the first
+  /// address [server]'s host resolves to. Pass [openChannel] to carry them
+  /// some other way instead; [address] is then unused, and [rehome] asks
+  /// [openChannel] for each new channel.
   static Future<MoshSession> connect({
     required MoshServerConfig server,
     required MoshCipher cipher,
     InternetAddress? address,
+    MoshDatagramChannelFactory? openChannel,
     int? columns,
     int? rows,
     InternetAddress? localAddress,
@@ -104,17 +108,25 @@ class MoshSession {
     int sendMtu = moshDefaultSendMtu,
     Duration ackInterval = const Duration(seconds: 3),
   }) async {
-    final remote = address ?? (await InternetAddress.lookup(server.host)).first;
-    final bindAddress =
-        localAddress ??
-        (remote.type == InternetAddressType.IPv6
-            ? InternetAddress.anyIPv6
-            : InternetAddress.anyIPv4);
-    final socket = await RawDatagramSocket.bind(bindAddress, localPort);
+    var factory = openChannel;
+    if (factory == null) {
+      final remote =
+          address ?? (await InternetAddress.lookup(server.host)).first;
+      factory = ({InternetAddress? localAddress, int localPort = 0}) =>
+          MoshUdpChannel.open(
+            remoteAddress: remote,
+            remotePort: server.port,
+            localAddress: localAddress,
+            localPort: localPort,
+          );
+    }
+    final channel = await factory(
+      localAddress: localAddress,
+      localPort: localPort,
+    );
     return MoshSession._(
-      socket: socket,
-      remoteAddress: remote,
-      remotePort: server.port,
+      channel: channel,
+      openChannel: factory,
       cipher: cipher,
       sendMtu: sendMtu,
       ackInterval: ackInterval,
@@ -138,7 +150,8 @@ class MoshSession {
     return _assumedAckNum + _pending.length;
   }
 
-  /// Rebinds the local UDP socket while keeping the Mosh session state.
+  /// Opens a new channel (a fresh local UDP socket by default) while keeping
+  /// the Mosh session state, for example after the network changed.
   Future<void> rehome({
     InternetAddress? localAddress,
     int localPort = 0,
@@ -149,20 +162,18 @@ class MoshSession {
     if (_rehoming) return;
     _rehoming = true;
     try {
-      final bindAddress =
-          localAddress ??
-          (_remoteAddress.type == InternetAddressType.IPv6
-              ? InternetAddress.anyIPv6
-              : InternetAddress.anyIPv4);
-      final socket = await RawDatagramSocket.bind(bindAddress, localPort);
+      final channel = await _openChannel(
+        localAddress: localAddress,
+        localPort: localPort,
+      );
       if (_closed) {
-        socket.close();
+        await channel.close();
         return;
       }
-      await _socketSub.cancel();
-      _socket.close();
-      _socket = socket;
-      _socketSub = _socket.listen(_handleSocketEvent, onError: _stderr.add);
+      await _channelSub.cancel();
+      await _channel.close();
+      _channel = channel;
+      _channelSub = _listen(_channel);
       _transmit(_clock.elapsedMilliseconds);
       _scheduleNext();
     } finally {
@@ -170,13 +181,13 @@ class MoshSession {
     }
   }
 
-  /// Closes the UDP socket and all streams.
+  /// Closes the channel and all streams.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
     _timer?.cancel();
-    await _socketSub.cancel();
-    _socket.close();
+    await _channelSub.cancel();
+    await _channel.close();
     await _stdout.close();
     await _stderr.close();
     await _echoAcks.close();
@@ -195,16 +206,15 @@ class MoshSession {
     if (!_done.isCompleted) _done.complete();
   }
 
-  void _handleSocketEvent(RawSocketEvent event) {
-    if (event != RawSocketEvent.read || _closed) return;
+  StreamSubscription<Uint8List> _listen(MoshDatagramChannel channel) =>
+      channel.datagrams.listen(_handlePacket, onError: _stderr.add);
 
-    Datagram? datagram;
-    while ((datagram = _socket.receive()) != null) {
-      try {
-        _handleDatagram(datagram!.data);
-      } catch (error) {
-        _stderr.add(error);
-      }
+  void _handlePacket(Uint8List packet) {
+    if (_closed) return;
+    try {
+      _handleDatagram(packet);
+    } catch (error) {
+      _stderr.add(error);
     }
     _pump();
   }
@@ -342,21 +352,14 @@ class MoshSession {
         nonce: _sendSeq++,
         plaintext: transport.encode(),
       );
-      if (!_trySend(packet)) break;
+      // A failed send is packet loss: retransmission covers it once the
+      // network is back.
+      if (!_channel.send(packet)) break;
     }
 
     _lastSentNum = newNum;
     _lastSendTime = now;
     _ackDeadline = -1;
-  }
-
-  bool _trySend(List<int> packet) {
-    try {
-      _socket.send(packet, _remoteAddress, _remotePort);
-      return true;
-    } on SocketException {
-      return false;
-    }
   }
 
   List<int> _chaff() {

@@ -313,6 +313,125 @@ void main() {
     });
   });
 
+  group('MoshSession over a custom channel', () {
+    final server = MoshServerConfig(
+      host: 'mosh.invalid',
+      port: 60001,
+      key: MoshKey(Uint8List(16)),
+    );
+    final cipher = MoshPacketCipher(_EchoAead());
+
+    MoshTransportInstruction decodeSent(Uint8List packet) {
+      final transport = MoshTransportPacket.decode(cipher.decrypt(packet));
+      final fragment = MoshFragment.decode(transport.payload);
+      return MoshTransportInstruction.decode(moshDecompress(fragment.contents));
+    }
+
+    Uint8List hostPacket(int seq, List<int> output) {
+      final hostBytes = _writer()..bytes(4, output);
+      final instruction = _writer()..bytes(2, hostBytes.takeBytes());
+      final message = _writer()..bytes(1, instruction.takeBytes());
+      final transport = MoshTransportInstruction(
+        oldNum: 0,
+        newNum: 1,
+        ackNum: 0,
+        diff: message.takeBytes(),
+      );
+      final fragment = moshFragments(
+        0,
+        moshCompress(transport.encode()),
+        moshDefaultSendMtu,
+      ).single;
+      return cipher.encrypt(
+        nonce: seq,
+        plaintext: MoshTransportPacket(
+          timestamp: 0,
+          timestampReply: MoshTransportPacket.noTimestamp,
+          payload: fragment.encode(),
+        ).encode(),
+      );
+    }
+
+    test(
+      'sends packets through the channel and reads output from it',
+      () async {
+        final channels = <_MemoryChannel>[];
+        final session = await MoshSession.connect(
+          server: server,
+          cipher: cipher,
+          openChannel: ({localAddress, localPort = 0}) async =>
+              _MemoryChannel()..also(channels.add),
+        );
+        addTearDown(session.close);
+        expect(channels, hasLength(1));
+
+        session.send(utf8.encode('hi'));
+        // Sends are paced, so the keystroke goes out on a later tick.
+        await _until(
+          () => channels.single.sent.map(decodeSent).last.newNum == 1,
+        );
+        final sent = channels.single.sent.map(decodeSent).toList();
+        expect(sent.last.newNum, 1);
+        expect(_containsBytes(sent.last.diff, utf8.encode('hi')), isTrue);
+
+        final output = session.stdout.first;
+        channels.single.receive(hostPacket(1, utf8.encode('ok')));
+        expect(utf8.decode(await output), 'ok');
+      },
+    );
+
+    test('rehome swaps in a new channel and closes the old one', () async {
+      final channels = <_MemoryChannel>[];
+      final ports = <int>[];
+      final session = await MoshSession.connect(
+        server: server,
+        cipher: cipher,
+        localPort: 4000,
+        openChannel: ({localAddress, localPort = 0}) async {
+          ports.add(localPort);
+          return _MemoryChannel()..also(channels.add);
+        },
+      );
+      addTearDown(session.close);
+
+      await session.rehome(localPort: 5000);
+
+      expect(ports, [4000, 5000]);
+      expect(channels.first.closed, isTrue);
+      expect(channels.last.sent, isNotEmpty);
+    });
+
+    test('a channel that cannot send is packet loss, not an error', () async {
+      final channel = _MemoryChannel()..online = false;
+      final session = await MoshSession.connect(
+        server: server,
+        cipher: cipher,
+        openChannel: ({localAddress, localPort = 0}) async => channel,
+      );
+      addTearDown(session.close);
+      final errors = <Object>[];
+      session.errors.listen(errors.add);
+
+      expect(() => session.send(utf8.encode('x')), returnsNormally);
+      channel.online = true;
+      session.send(utf8.encode('y'));
+      await _until(() => channel.sent.isNotEmpty);
+      expect(decodeSent(channel.sent.last).newNum, 2);
+      expect(errors, isEmpty);
+    });
+
+    test('close closes the channel', () async {
+      final channel = _MemoryChannel();
+      final session = await MoshSession.connect(
+        server: server,
+        cipher: cipher,
+        openChannel: ({localAddress, localPort = 0}) async => channel,
+      );
+      await session.close();
+      expect(channel.closed, isTrue);
+    });
+  });
+
   group('MoshPacketCipher', () {
     test('frames packets with the 8-byte wire nonce', () {
       final cipher = MoshPacketCipher(_EchoAead());
@@ -655,5 +774,61 @@ class _EchoAead implements MoshAead {
   Uint8List seal({required Uint8List nonce, required Uint8List plaintext}) {
     expect(nonce, hasLength(12));
     return Uint8List.fromList([...plaintext, ...List<int>.filled(16, 0xaa)]);
+  }
+}
+
+bool _containsBytes(List<int> haystack, List<int> needle) {
+  for (var i = 0; i + needle.length <= haystack.length; i++) {
+    var match = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (haystack[i + j] != needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+extension<T> on T {
+  void also(void Function(T) action) => action(this);
+}
+
+/// A channel that keeps what the session sends and delivers what the test
+/// hands it.
+class _MemoryChannel implements MoshDatagramChannel {
+  final sent = <Uint8List>[];
+  final _incoming = StreamController<Uint8List>.broadcast(sync: true);
+  var online = true;
+  var closed = false;
+
+  void receive(Uint8List packet) => _incoming.add(packet);
+
+  @override
+  Stream<Uint8List> get datagrams => _incoming.stream;
+
+  @override
+  bool send(Uint8List packet) {
+    if (!online) return false;
+    sent.add(packet);
+    return true;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    await _incoming.close();
+  }
+}
+
+/// Waits up to two seconds for [condition], for the session's paced sends.
+Future<void> _until(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 2));
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for the session.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
   }
 }
